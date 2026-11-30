@@ -3,20 +3,27 @@ import argparse
 import re
 from pathlib import Path
 import pandas as pd
-from sklearn.metrics import (accuracy_score, f1_score, hamming_loss, jaccard_score, precision_recall_fscore_support, precision_score, recall_score)
-from sklearn.preprocessing import MultiLabelBinarizer
-from depression_nlp.cbt_taxonomy import (ALL_DOMAIN_LABELS, ALL_SUBDOMAIN_LABELS, LABEL_ALIASES, SUBDOMAIN_TO_DOMAIN)
+from depression_nlp.cbt_taxonomy import ALL_DOMAIN_LABELS, LABEL_ALIASES, SUBDOMAIN_TO_DOMAIN
 from depression_nlp.data_preprocessing.sessions import normalize_integer
 
 KEYS = ["Patient_code", "Therapist_code", "Session", "Utterance_id"]
-SUBDOMAIN_LABELS = list(ALL_SUBDOMAIN_LABELS)
-DOMAIN_LABELS = list(ALL_DOMAIN_LABELS)
+LABEL_COLUMNS = ["Label 1", "Label 2", "Label 3"]
+PREDICTED_COLUMNS = ["Predicted_label_1", "Predicted_label_2", "Predicted_label_3"]
+CBT_DOMAINS = [domain for domain in ALL_DOMAIN_LABELS if domain != "other"]
+
+def label_key(value) -> str:
+    """Normalize spreadsheet text and remove the domain prefix."""
+    if pd.isna(value):
+        return ""
+    label = re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
+    return re.sub(r"^domain_[123]_", "", label)
+
 
 def normalize_label(value) -> str | None:
-    """Convert spreadsheet labels to the internal label names."""
-    if pd.isna(value) or not str(value).strip():
+    """Convert a spreadsheet label to its internal name."""
+    label = label_key(value)
+    if not label:
         return None
-    label = re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
     label = LABEL_ALIASES.get(label, label)
     if label not in SUBDOMAIN_TO_DOMAIN:
         raise ValueError(f"Unknown annotation label: {value}")
@@ -29,19 +36,17 @@ def make_label_set(values) -> frozenset[str]:
         raise ValueError("OTHER must not be combined with an intervention label.")
     return labels
 
-def read_annotations(path: str | Path) -> pd.DataFrame:
+def read_annotations(path: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Read and combine every dyad sheet from the annotation workbook."""
     sheets = pd.read_excel(path, sheet_name=None)
-    required = set(KEYS + ["Utterance", "Label 1", "Label 2", "Label 3"])
+    required = set(KEYS + LABEL_COLUMNS)
     frames = []
     for sheet_name, frame in sheets.items():
-        if frame.dropna(how="all").empty:
+        if sheet_name.strip().casefold() == "lists" or frame.dropna(how="all").empty:
             continue
         missing = required.difference(frame.columns)
         if missing:
             raise ValueError(f"Sheet '{sheet_name}' is missing columns: {sorted(missing)}")
-        frame = frame.copy()
-        frame["Annotation_sheet"] = sheet_name
         frames.append(frame)
 
     if not frames:
@@ -53,7 +58,22 @@ def read_annotations(path: str | Path) -> pd.DataFrame:
     annotations["Therapist_code"] = annotations["Therapist_code"].astype(str).str.strip()
     annotations["Session"] = annotations["Session"].map(lambda value: normalize_integer(value, "Session"))
     annotations["Utterance_id"] = annotations["Utterance_id"].map(lambda value: normalize_integer(value, "Utterance_id"))
-    annotations["Gold_labels"] = annotations.apply(lambda row: make_label_set([row["Label 1"], row["Label 2"], row["Label 3"]]), axis=1)
+
+    # Record exclusions before parsing clinical labels.
+    markers = annotations[LABEL_COLUMNS].apply(lambda column: column.map(label_key))
+    if "exclusion_reason" in annotations.columns:
+        markers["exclusion_reason"] = annotations["exclusion_reason"].map(label_key)
+    patient_speech = markers.eq("patient_speech").any(axis=1)
+    sensitive = markers.eq("sensitive_information").any(axis=1)
+    if "exclude_sensitive" in annotations.columns:
+        sensitive |= annotations["exclude_sensitive"].map(label_key).isin({"true", "yes", "1", "1_0"})
+    excluded = pd.concat([
+        annotations.loc[patient_speech, KEYS].assign(exclusion_reason="patient_speech"),
+        annotations.loc[sensitive, KEYS].assign(exclusion_reason="sensitive_information"),
+    ], ignore_index=True).drop_duplicates()
+
+    annotations = annotations.loc[~(patient_speech | sensitive)].copy()
+    annotations["Gold_labels"] = [make_label_set(values) for values in annotations[LABEL_COLUMNS].itertuples(index=False, name=None)]
 
     unannotated = annotations["Gold_labels"].map(len).eq(0)
     if unannotated.any():
@@ -62,155 +82,122 @@ def read_annotations(path: str | Path) -> pd.DataFrame:
 
     if annotations.duplicated(KEYS).any():
         raise ValueError("The annotation workbook contains duplicated utterance keys.")
-    return annotations
+    return annotations, excluded
 
 def read_predictions(path: str | Path) -> pd.DataFrame:
     """Read final model predictions produced from the JSON files."""
-    predictions = pd.read_csv(path)
-    required = set(KEYS + ["Prediction_status", "Selection_source", "Predicted_label_1", "Predicted_label_2", "Predicted_label_3"])
+    try:
+        predictions = pd.read_csv(path, sep=None, engine="python", encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        predictions = pd.read_csv(path, sep=None, engine="python", encoding="cp1252")
+    predictions.columns = predictions.columns.str.strip()
+    predictions = predictions.rename(columns={"Patient_Code": "Patient_code", "Therapist_Code": "Therapist_code"})
+    required = set(KEYS + ["Prediction_status", "Selection_source", *PREDICTED_COLUMNS])
     missing = required.difference(predictions.columns)
     if missing:
         raise ValueError(f"Prediction file is missing columns: {sorted(missing)}")
-    if predictions["Prediction_status"].ne("ready").any():
-        raise ValueError("Final evaluation cannot run while intervention_threshold is pending.")
     predictions["Patient_code"] = predictions["Patient_code"].astype(str).str.strip()
     predictions["Therapist_code"] = predictions["Therapist_code"].astype(str).str.strip()
     predictions["Session"] = predictions["Session"].map(lambda value: normalize_integer(value, "Session"))
     predictions["Utterance_id"] = predictions["Utterance_id"].map(lambda value: normalize_integer(value, "Utterance_id"))
-    predictions["Predicted_labels"] = predictions.apply(lambda row: make_label_set([row["Predicted_label_1"], row["Predicted_label_2"], row["Predicted_label_3"]]), axis=1)
     return predictions
 
 def to_domains(labels: frozenset[str]) -> frozenset[str]:
     return frozenset(SUBDOMAIN_TO_DOMAIN[label] for label in labels)
 
-def calculate_metrics(gold_sets, predicted_sets, classes: list[str]) -> dict:
-    """Calculate multilabel classification metrics."""
-    encoder = MultiLabelBinarizer(classes=classes)
-    encoder.fit([classes])
-    y_true = encoder.transform(gold_sets)
-    y_pred = encoder.transform(predicted_sets)
+def metric_row(sample: str, label: str, n_utterances: int, support: int, n_predicted: int, n_correct: int) -> dict:
+    """Report binary or pooled precision, recall and F1 from label counts."""
+    undefined = 0.0 if n_utterances else None
     return {
-        "n_utterances": len(gold_sets),
-        "exact_match": accuracy_score(y_true, y_pred),
-        "precision_micro": precision_score(y_true, y_pred, average="micro", zero_division=0),
-        "recall_micro": recall_score(y_true, y_pred, average="micro", zero_division=0),
-        "f1_micro": f1_score(y_true, y_pred, average="micro", zero_division=0),
-        "f1_macro": f1_score(y_true, y_pred, average="macro", zero_division=0),
-        "precision_samples": precision_score(y_true, y_pred, average="samples", zero_division=0),
-        "recall_samples": recall_score(y_true, y_pred, average="samples", zero_division=0),
-        "f1_samples": f1_score(y_true, y_pred, average="samples", zero_division=0),
-        "jaccard_samples": jaccard_score(y_true, y_pred, average="samples", zero_division=0),
-        "hamming_loss": hamming_loss(y_true, y_pred)}
+        "sample": sample, "label": label, "n_utterances": n_utterances,
+        "support": support, "n_predicted": n_predicted, "n_correct": n_correct,
+        "precision": n_correct / n_predicted if n_predicted else undefined,
+        "recall": n_correct / support if support else undefined,
+        "f1": 2 * n_correct / (support + n_predicted) if support + n_predicted else undefined,
+    }
 
-def add_scope_metrics(rows: list[dict], scope: str, frame: pd.DataFrame) -> None:
-    """Add subdomain and domain metrics for one evaluation subset."""
-    if frame.empty:
-        return
-    for level, gold_column, predicted_column, classes in [
-        ("subdomain", "Gold_labels", "Predicted_labels", SUBDOMAIN_LABELS),
-        ("domain", "Gold_domains", "Predicted_domains", DOMAIN_LABELS),
-    ]:
-        metrics = calculate_metrics(frame[gold_column], frame[predicted_column], classes)
-        rows.append({"scope": scope, "level": level, **metrics})
+def label_metrics(frame: pd.DataFrame, sample: str, label: str) -> dict:
+    """Count a label once per utterance, including false positives."""
+    gold = frame["Gold_domains"].map(lambda domains: label in domains)
+    predicted = frame["Predicted_domains"].map(lambda domains: label in domains)
+    return metric_row(sample, label, len(frame), int(gold.sum()), int(predicted.sum()), int((gold & predicted).sum()))
 
-def calculate_per_label_metrics(frame: pd.DataFrame, level: str) -> pd.DataFrame:
-    """Calculate precision, recall, F1, and support for every label."""
-    if level == "subdomain":
-        gold_sets, predicted_sets, classes = frame["Gold_labels"], frame["Predicted_labels"], SUBDOMAIN_LABELS
-    else:
-        gold_sets, predicted_sets, classes = frame["Gold_domains"], frame["Predicted_domains"], DOMAIN_LABELS
-    encoder = MultiLabelBinarizer(classes=classes)
-    encoder.fit([classes])
-    y_true, y_pred = encoder.transform(gold_sets), encoder.transform(predicted_sets)
-    precision, recall, f1, support = precision_recall_fscore_support(y_true, y_pred, average=None, zero_division=0)
-    return pd.DataFrame({
-        "level": level,
-        "label": classes,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "support": support})
+def calculate_paper_metrics(enriched: pd.DataFrame, random: pd.DataFrame) -> pd.DataFrame:
+    """Summarize domain predictions on enriched utterances and OTHER on random ones."""
+    domains = [label_metrics(enriched, "enriched", domain) for domain in CBT_DOMAINS]
+    # Sum domain counts for micro scores. Gold OTHER has no positive CBT domain.
+    overall = metric_row("enriched", "overall", len(enriched), sum(row["support"] for row in domains),
+                         sum(row["n_predicted"] for row in domains), sum(row["n_correct"] for row in domains))
+    overall["f1_macro"] = sum(row["f1"] for row in domains) / len(domains) if len(enriched) else None
+    return pd.DataFrame([overall, *domains, label_metrics(random, "random", "other")])
+
+def calculate_selection_diagnostics(enriched: pd.DataFrame, random: pd.DataFrame) -> pd.DataFrame:
+    """Report target matches and reference class counts for the annotated samples."""
+    rows = []
+    for target in ["overall", *CBT_DOMAINS]:
+        group = enriched if target == "overall" else enriched.loc[enriched["Selection_source"].eq(target)]
+        n_selected = len(group)
+        n_matches = sum(source in gold for source, gold in zip(group["Selection_source"], group["Gold_domains"]))
+        n_gold_other = sum("other" in gold for gold in group["Gold_domains"])
+        rows.append({
+            "sample": "enriched", "target_domain": target, "n_selected": n_selected, "n_target_matches": n_matches,
+            "target_match_rate": n_matches / n_selected if n_selected else None,
+            "n_gold_other": n_gold_other, "n_gold_intervention": n_selected - n_gold_other,
+        })
+    random_other = sum("other" in gold for gold in random["Gold_domains"])
+    rows.append({
+        "sample": "random", "target_domain": "", "n_selected": len(random), "n_target_matches": None,
+        "target_match_rate": None, "n_gold_other": random_other, "n_gold_intervention": len(random) - random_other,
+    })
+    diagnostics = pd.DataFrame(rows)
+    diagnostics["n_target_matches"] = diagnostics["n_target_matches"].astype("Int64")
+    return diagnostics
 
 def evaluate(annotation_path: str | Path, prediction_path: str | Path, output_root: str | Path) -> None:
-    """Merge annotations with predictions and calculate final metrics."""
-    annotations = read_annotations(annotation_path)
+    """Export paper metrics, selection diagnostics and the exclusion audit."""
+    annotations, excluded = read_annotations(annotation_path)
     predictions = read_predictions(prediction_path)
 
-    prediction_columns = KEYS + [
-        "Selection_source",
-        "Intervention_score",
-        "Threshold",
-        "Predicted_label_1",
-        "Predicted_label_2",
-        "Predicted_label_3",
-        "Predicted_labels",
-        "Utterance_uid",
-        "Source_json",
-    ]
-    merged = annotations.merge(predictions[prediction_columns], on=KEYS, how="left", validate="one_to_one")
+    excluded_keys = pd.MultiIndex.from_frame(excluded[KEYS])
+    predictions = predictions.loc[~pd.MultiIndex.from_frame(predictions[KEYS]).isin(excluded_keys)]
 
-    missing = merged["Predicted_labels"].isna()
+    output_root = Path(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+    excluded.to_csv(output_root / "excluded_utterances.csv", index=False)
+    if annotations.empty:
+        raise ValueError("No eligible clinical annotations remain for evaluation.")
+
+    prediction_columns = KEYS + ["Selection_source", "Prediction_status", *PREDICTED_COLUMNS]
+    merged = annotations[KEYS + ["Gold_labels"]].merge(
+        predictions[prediction_columns], on=KEYS, how="left", validate="one_to_one", indicator=True)
+    missing = merged["_merge"].ne("both")
     if missing.any():
         examples = merged.loc[missing, KEYS].head(10)
         raise ValueError(f"Annotations without matching predictions:\n{examples.to_string(index=False)}")
 
+    merged["Selection_source"] = merged["Selection_source"].map(label_key)
+    valid_source = merged["Selection_source"].isin(["random", *CBT_DOMAINS])
+    if not valid_source.all():
+        raise ValueError(f"{int((~valid_source).sum())} eligible utterances have an unknown Selection_source. Expected random or one of {CBT_DOMAINS}.")
+
+    if merged["Prediction_status"].ne("ready").any():
+        raise ValueError("Paper metrics require final predictions. Export predictions with the intervention threshold set.")
+
     merged["Gold_domains"] = merged["Gold_labels"].map(to_domains)
-    merged["Predicted_domains"] = merged["Predicted_labels"].map(to_domains)
-    merged["Correct_labels"] = merged.apply(lambda row: row["Gold_labels"] & row["Predicted_labels"], axis=1)
-    merged["False_positive_labels"] = merged.apply(lambda row: row["Predicted_labels"] - row["Gold_labels"], axis=1)
-    merged["False_negative_labels"] = merged.apply(lambda row: row["Gold_labels"] - row["Predicted_labels"], axis=1)
-    merged["Exact_match"] = merged["Gold_labels"] == merged["Predicted_labels"]
-    merged["Jaccard"] = merged.apply(
-        lambda row: len(row["Gold_labels"] & row["Predicted_labels"]) / len(row["Gold_labels"] | row["Predicted_labels"]),
-        axis=1,
-    )
+    merged["Predicted_domains"] = [to_domains(make_label_set(values)) for values in merged[PREDICTED_COLUMNS].itertuples(index=False, name=None)]
+    random_mask = merged["Selection_source"].eq("random")
+    enriched, random = merged.loc[~random_mask], merged.loc[random_mask]
+    if random["Predicted_domains"].map(len).eq(0).any():
+        raise ValueError("At least one eligible random utterance has no final predicted label.")
 
-    metrics = []
-    add_scope_metrics(metrics, "overall", merged)
-
-    random_mask = merged["Selection_source"].fillna("").str.lower().eq("random")
-    add_scope_metrics(metrics, "random", merged.loc[random_mask])
-    add_scope_metrics(metrics, "enriched", merged.loc[~random_mask])
-
-    for (patient, therapist), group in merged.groupby(["Patient_code", "Therapist_code"]):
-        add_scope_metrics(metrics, f"dyad:{patient}_{therapist}", group)
-
-    output_root = Path(output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
-
-    display_columns = KEYS + [
-        "Annotation_sheet",
-        "Utterance",
-        "Selection_source",
-        "Intervention_score",
-        "Threshold",
-        "Gold_labels",
-        "Predicted_labels",
-        "Correct_labels",
-        "False_positive_labels",
-        "False_negative_labels",
-        "Exact_match",
-        "Jaccard",
-    ]
-    details = merged[display_columns].copy()
-    for column in ["Gold_labels", "Predicted_labels", "Correct_labels", "False_positive_labels", "False_negative_labels"]:
-        details[column] = details[column].map(lambda labels: ";".join(sorted(labels)))
-
-    details.to_csv(output_root / "evaluation_rows.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(metrics).to_csv(output_root / "evaluation_metrics.csv", index=False)
-
-    per_label = pd.concat([
-        calculate_per_label_metrics(merged, "subdomain"),
-        calculate_per_label_metrics(merged, "domain"),
-    ], ignore_index=True)
-    per_label.to_csv(output_root / "per_label_metrics.csv", index=False)
-
-    print(f"Evaluation completed for {len(merged)} annotated utterances.")
+    calculate_paper_metrics(enriched, random).to_csv(output_root / "paper_metrics.csv", index=False, float_format="%.3f")
+    calculate_selection_diagnostics(enriched, random).to_csv(output_root / "selection_diagnostics.csv", index=False, float_format="%.3f")
+    print(f"Evaluated {len(enriched)} enriched and {len(random)} random utterances.")
     print(f"Results saved to {output_root.resolve()}")
 
 def main() -> None:
     """Evaluate model predictions from the command line."""
-    parser = argparse.ArgumentParser(description="Evaluate intervention predictions.")
+    parser = argparse.ArgumentParser(description="Report enriched domain metrics and random OTHER metrics for the paper.")
     parser.add_argument("--annotations", required=True)
     parser.add_argument("--predictions", required=True)
     parser.add_argument("--output-root", required=True)

@@ -103,18 +103,20 @@ python -m depression_nlp.model_evaluation.extract_predictions \
   --output /workspace/app/depression-results/model_evaluation/model_predictions.csv \
   --config /workspace/app/depression-nlp/configs/pipeline.yaml
 
-#### 5. Evaluate the LLM model
-python -m depression_nlp.model_evaluation.evaluate_predictions \
-  --annotations /workspace/app/depression-results/annotated_candidates.xlsx \
-  --predictions /workspace/app/depression-results/model_evaluation/model_predictions.csv \
-  --output-root /workspace/app/depression-results/model_evaluation/results
-
-#### 6. Calculate Threshold
+#### 5. Calculate Threshold
 python -m depression_nlp.model_evaluation.calculate_threshold \
-  --annotations /workspace/app/depression-results/annotated_candidates.xlsx \
+  --annotations /workspace/app/depression-results/example_annotated_candidates.xlsx \
   --predictions /workspace/app/depression-results/model_evaluation/model_predictions.csv \
   --output-root /workspace/app/depression-results/model_evaluation/threshold \
   --config /workspace/app/depression-nlp/configs/pipeline.yaml
+
+#### 5.1 Run Extract scores again
+
+#### 6. Evaluate the LLM model
+python -m depression_nlp.model_evaluation.evaluate_predictions \
+  --annotations /workspace/app/depression-results/example_annotated_candidates.xlsx \
+  --predictions /workspace/app/depression-results/model_evaluation/model_predictions.csv \
+  --output-root /workspace/app/depression-results/model_evaluation/results
 
 #### 7. Get the therapist profile
 python -m depression_nlp.feature_engineering.therapist_profile \

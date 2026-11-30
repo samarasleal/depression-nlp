@@ -75,7 +75,7 @@ def extract_predictions(input_root: str | Path, reference_spreadsheet: str | Pat
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    predictions.to_csv(output_path, index=False, encoding="utf-8-sig")
+    predictions.to_csv(output_path, sep=";", index=False, encoding="utf-8-sig")
     print(f"{len(predictions)} selected utterances saved to {output_path.resolve()}")
 
     if threshold is None:

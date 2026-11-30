@@ -35,5 +35,6 @@ src/depression_nlp/feature_extraction/logmel.py
 src/depression_nlp/feature_extraction/storage.py
 src/depression_nlp/model_evaluation/__init__.py
 src/depression_nlp/model_evaluation/calculate_threshold.py
+src/depression_nlp/model_evaluation/check_decisions.py
 src/depression_nlp/model_evaluation/evaluate_predictions.py
 src/depression_nlp/model_evaluation/extract_predictions.py

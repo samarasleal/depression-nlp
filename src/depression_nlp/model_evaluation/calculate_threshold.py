@@ -12,31 +12,42 @@ from depression_nlp.model_evaluation.evaluate_predictions import (KEYS, read_ann
 
 def load_threshold_data(annotation_path: str | Path, prediction_path: str | Path, calibration_source: str) -> pd.DataFrame:
     """Merge clinical labels with intervention scores."""
-    annotations = read_annotations(annotation_path)
-    predictions = pd.read_csv(prediction_path, dtype={"Patient_code": str, "Therapist_code": str})
-    required = set(KEYS + ["Selection_source", "Intervention_score"])
-    missing = required.difference(predictions.columns)
+    annotations, _ = read_annotations(annotation_path)
+    try:
+        predictions = pd.read_csv(prediction_path, sep=None, engine="python", encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        predictions = pd.read_csv(prediction_path, sep=None, engine="python", encoding="cp1252")
+
+    predictions.columns = predictions.columns.str.strip()
+    predictions = predictions.rename(columns={"Patient_Code": "Patient_code", "Therapist_Code": "Therapist_code"})
+    columns = KEYS + ["Selection_source", "Intervention_score"]
+    missing = set(columns).difference(predictions.columns)
     if missing:
         raise ValueError(f"Prediction file is missing columns: {sorted(missing)}")
 
-    predictions["Patient_code"] = predictions["Patient_code"].str.strip()
-    predictions["Therapist_code"] = predictions["Therapist_code"].str.strip()
-    predictions["Session"] = predictions["Session"].map(lambda value: normalize_integer(value, "Session"))
-    predictions["Utterance_id"] = predictions["Utterance_id"].map(lambda value: normalize_integer(value, "Utterance_id"))
+    for column in ("Patient_code", "Therapist_code"):
+        predictions[column] = predictions[column].astype(str).str.strip()
+    for column in ("Session", "Utterance_id"):
+        predictions[column] = predictions[column].map(lambda value: normalize_integer(value, column))
     if predictions.duplicated(KEYS).any():
         raise ValueError("The prediction file contains duplicated utterance keys.")
 
-    columns = KEYS + ["Selection_source", "Intervention_score"]
     data = annotations[KEYS + ["Gold_labels"]].merge(predictions[columns], on=KEYS, how="left", validate="one_to_one")
     if data["Intervention_score"].isna().any():
         missing_rows = data.loc[data["Intervention_score"].isna(), KEYS].head(10)
         raise ValueError(f"Annotations without intervention scores:\n{missing_rows.to_string(index=False)}")
 
+    calibration_source = calibration_source.strip().lower()
     if calibration_source != "all":
-        mask = data["Selection_source"].fillna("").str.lower().eq(calibration_source)
-        data = data.loc[mask].copy()
+        source = data["Selection_source"].fillna("").astype(str).str.strip().str.lower()
+        data = data.loc[source.eq(calibration_source)].copy()
     if data.empty:
         raise ValueError(f"No utterances found for calibration_source='{calibration_source}'.")
+
+    scores = data["Intervention_score"].astype("string").str.strip().str.replace(",", ".", regex=False)
+    data["Intervention_score"] = pd.to_numeric(scores, errors="coerce")
+    if not data["Intervention_score"].between(0, 1).fillna(False).all():
+        raise ValueError("Calibration requires valid Intervention_score values between 0 and 1.")
 
     data["Gold_intervention"] = data["Gold_labels"].map(lambda labels: int("other" not in labels))
     data["Gold_class"] = data["Gold_intervention"].map({0: "OTHER", 1: "INTERVENTION"})
