@@ -1,5 +1,4 @@
 # Pyannote diarization followed by F0, energy, and LogMel extraction.
-
 # Activate .venv
 """ cd /workspace/app/depression-nlp
 source .venv/bin/activate """
@@ -8,7 +7,6 @@ import argparse
 import os
 from pathlib import Path
 import pandas as pd
-from dotenv import load_dotenv
 from depression_nlp.config import load_config
 from depression_nlp.data_preprocessing.audio import (calculate_frame_length, calculate_hop_length, extract_speaker_audio, get_seconds, load_and_preprocess_audio, split_audio_chunks)
 from depression_nlp.data_preprocessing.diarization import (assign_speaker_roles, create_diarization_pipeline, diarize_audio, get_speaker_embedding, identify_patient_speaker, identify_reference_speaker)
@@ -173,20 +171,16 @@ def run_pipeline(spreadsheet: str, audio_root: str, output: str, feature_root: s
     print(f"Pipeline finished. Results saved to {output}.")
 
 def main() -> None:
-    """Load command-line/environment settings and run the pipeline."""
-    load_dotenv()
+    """Load command-line arguments and run the pipeline."""
     parser = argparse.ArgumentParser(description="Diarize sessions and extract acoustic features.")
-    parser.add_argument("--spreadsheet", default=os.getenv("INPUT_SPREADSHEET"))
-    parser.add_argument("--audio-root", default=os.getenv("AUDIO_ROOT"))
-    parser.add_argument("--output", default=os.getenv("OUTPUT_DATAFRAME"))
-    parser.add_argument("--feature-root", default=os.getenv("FEATURE_ROOT"))
-    parser.add_argument("--config", default=os.getenv("PIPELINE_CONFIG", "configs/pipeline.yaml"))
-    parser.add_argument("--transcription-root", default=os.getenv("TRANSCRIPTION_ROOT"))
+    parser.add_argument("--spreadsheet", required=True)
+    parser.add_argument("--audio-root", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--feature-root", required=True)
+    parser.add_argument("--transcription-root", required=True)
+    parser.add_argument("--config", default="configs/pipeline.yaml")
     args = parser.parse_args()
-    required = ("spreadsheet", "audio_root", "output", "feature_root", "transcription_root")
-    missing = [name for name in required if not getattr(args, name)]
-    if missing:
-        parser.error(f"Missing values for: {', '.join(missing)}")
+
     run_pipeline(
         args.spreadsheet,
         args.audio_root,

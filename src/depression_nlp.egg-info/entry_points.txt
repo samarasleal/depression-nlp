@@ -2,5 +2,10 @@
 depression-annotation = depression_nlp.deidentification.export_annotations:main
 depression-cbt-screening = depression_nlp.cbt_screening.pipeline_screening:main
 depression-deidentify = depression_nlp.deidentification.pipeline_deidentification:main
+depression-e0 = depression_nlp.model_evaluation.run_e0:main
+depression-e1 = depression_nlp.model_evaluation.run_e1:main
+depression-evaluate = depression_nlp.model_evaluation.evaluate_predictions:main
 depression-features = depression_nlp.pipeline_raw_features:main
+depression-scores = depression_nlp.model_evaluation.extract_predictions:main
+depression-threshold = depression_nlp.model_evaluation.calculate_threshold:main
 depression-validate-diarization = depression_nlp.diarization_validation.pipeline_validation:main

@@ -3,7 +3,6 @@ import argparse
 import os
 from pathlib import Path
 import pandas as pd
-from dotenv import load_dotenv
 from pyannote.metrics.diarization import DiarizationErrorRate
 from depression_nlp.config import load_config
 from depression_nlp.data_preprocessing.audio import get_seconds
@@ -112,25 +111,20 @@ def run_validation(spreadsheet: str, audio_root: str, validation_root: str, conf
     print(f"Detailed results saved to: {results_path}")
 
 def main() -> None:
-    """Load settings and run diarization validation."""
-    load_dotenv()
-    parser = argparse.ArgumentParser(description=("Validate selected diarization sessions."))
-    parser.add_argument("--spreadsheet", default=os.getenv("INPUT_SPREADSHEET"))
-    parser.add_argument("--audio-root", default=os.getenv("AUDIO_ROOT"))
-    parser.add_argument("--validation-root", default=os.getenv( "DIARIZATION_VALIDATION_ROOT", "data/diarization_validation"))
-    parser.add_argument("--config", default=os.getenv("PIPELINE_CONFIG", "configs/pipeline.yaml"))
+    """Load arguments and run diarization validation."""
+    parser = argparse.ArgumentParser(description="Validate selected diarization sessions.")
+    parser.add_argument("--spreadsheet", required=True)
+    parser.add_argument("--audio-root", required=True)
+    parser.add_argument("--validation-root", required=True)
+    parser.add_argument("--config", default="configs/pipeline.yaml")
     args = parser.parse_args()
-    required_arguments = ("spreadsheet", "audio_root")
-    missing_arguments = [name for name in required_arguments if not getattr(args, name)]
-    if missing_arguments:
-        parser.error("Missing values for: "
-            f"{', '.join(missing_arguments)}")
     run_validation(
         spreadsheet=args.spreadsheet,
         audio_root=args.audio_root,
         validation_root=args.validation_root,
         config_path=args.config,
-        hf_token=os.getenv("HF_TOKEN", ""))
+        hf_token=os.getenv("HF_TOKEN", "")
+    )
 
 if __name__ == "__main__":
     main()
